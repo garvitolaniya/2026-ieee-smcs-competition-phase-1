@@ -1,0 +1,443 @@
+from __future__ import annotations
+import argparse,csv,sys,time
+from pathlib import Path
+import cv2
+import numpy as np
+import pandas as pd
+from tqdm import tqdm
+
+ROOT=Path(__file__).resolve().parent
+for q in (ROOT,ROOT/"src",ROOT/"src"/"accelerated_features"):
+    if str(q) not in sys.path: sys.path.insert(0,str(q))
+from prepare_mission_data import MissionData
+from src.msckf.IMU import IMUMeasurement
+from src.msckf.MSCKF import MSCKF,MSCKFParameters
+from src.utils.geometry import Isometry3D
+
+np.random.seed(42)
+FOV=60.0
+EVIDENCE_R=30.0
+RES=0.25
+N4_MIN=4
+CONF_K=3.0
+FREE_R=0.25
+OCC_DZ=0.50
+COMP_RES=0.05
+COMP_SIZE=600
+WALL_THICKNESS_M=0.20
+UNKNOWN,FREE,OCCUPIED=0,1,2
+DEFAULT_VIDEO=ROOT/"dataset/SMEC2026/small_world/small_world_flyover.mp4"
+DEFAULT_IMU=ROOT/"dataset/SMEC2026/small_world/small_world_flyover.csv"
+DEFAULT_OUT=ROOT/"sim_logs"
+T_W_C=Isometry3D(np.array([[0.,0.,1.],[-1.,0.,0.],[0.,-1.,0.]]),np.zeros(3))
+
+def args():
+    p=argparse.ArgumentParser(description="MP4+IMU -> VIO -> world model -> competition 600x600 wall map")
+    p.add_argument("--video",default=str(DEFAULT_VIDEO))
+    p.add_argument("--imu",default=str(DEFAULT_IMU))
+    p.add_argument("--output_dir",default=str(DEFAULT_OUT))
+    p.add_argument("--max_frames",type=int,default=0,help="0 = full mission")
+    p.add_argument("--horizontal_fov",type=float,default=FOV)
+    p.add_argument("--log_images",action="store_true")
+    p.add_argument("--vio_only",action="store_true")
+    p.add_argument("--aruco_stride",type=int,default=1,help="E2: inspect every Nth frame for origin markers")
+    p.add_argument("--strict_e2",action="store_true",help="Fail instead of using provisional VIO-start frame when ArUco reference cannot be recovered")
+    return p.parse_args()
+
+def Kmat(w,h,fov):
+    fx=w/(2*np.tan(np.deg2rad(fov)/2))
+    return np.array([[fx,0,w/2],[0,fx,h/2],[0,0,1]],float)
+
+def rerun(enabled):
+    if not enabled:return None
+    try:
+        import rerun as rr
+        rr.init("SMCS2026_MSCKF_MISSION",spawn=True);return rr
+    except Exception as e:
+        print("Rerun disabled:",e);return None
+
+def make_msckf(w,h,K,rr=None):
+    p=MSCKFParameters(T_W_C=T_W_C,K=K,width=int(w),height=int(h),only_imu=False,
+        accelerometer_noise_density=.01,accelerometer_random_walk=.0001,
+        gyroscope_noise_density=.001,gyroscope_random_walk=.00001,
+        W_gravity=np.array([0.,0.,-9.81]),number_of_extracted_features=256,
+        min_cosine_similarity=.82,use_parallax=True,min_parallax=20,
+        epipolar_rejection_threshold=5,homography_rejection_threshold=5,
+        min_number_of_frames_to_be_lost=1,min_number_of_frames_to_be_tracked=5,
+        max_number_of_camera_states=30)
+    return MSCKF(parameters=p,rr=rr),p
+
+def run_vio(a,out):
+    print("\n"+"="*88+"\nPHASE B : MSCKF / XFEAT MISSION VIO\n"+"="*88)
+    with MissionData(a.video,a.imu) as m:
+        if a.max_frames<0:raise ValueError("--max_frames must be >=0")
+        limit=m.frame_count if a.max_frames==0 else min(a.max_frames,m.frame_count)
+        K=Kmat(m.width,m.height,a.horizontal_fov); rr=rerun(a.log_images)
+        ek,p=make_msckf(m.width,m.height,K,rr)
+        print("Video:",a.video);print("IMU:",a.imu)
+        print(f"Resolution: {m.width}x{m.height} | FPS: {m.fps:.6f} | frames: {limit}")
+        print(f"fx={K[0,0]:.6f}, fy={K[1,1]:.6f}, cx={K[0,2]:.3f}, cy={K[1,2]:.3f}")
+        rows=[];imu_n=0;times=[]
+        bar=tqdm(total=limit,desc="VIO frames",unit="frame")
+        try:
+            for f in m.frames():
+                if f.index>=limit:break
+                t=time.perf_counter()
+                for r in m.imu_interval_for_frame(f.index).itertuples(index=False):
+                    ek.imu_callback(IMUMeasurement(float(r.timestamp),
+                        np.array([r.wx,r.wy,r.wz],float),np.array([r.ax,r.ay,r.az],float)))
+                    imu_n+=1
+                ek.feature_callback(f.image)
+                T=ek.state.imu.T_W_Ii
+                x=np.asarray(T.t,float);R=np.asarray(T.R,float)
+                rows.append(dict(frame_index=f.index,timestamp=f.timestamp,x=x[0],y=x[1],z=x[2],
+                    r00=R[0,0],r01=R[0,1],r02=R[0,2],r10=R[1,0],r11=R[1,1],r12=R[1,2],
+                    r20=R[2,0],r21=R[2,1],r22=R[2,2],imu_initialized=ek.state.imu.is_initialized,
+                    camera_states=len(ek.state.cameras),active_features=len(ek.features),
+                    estimated_world_points=len(ek.estimated_world_points)))
+                times.append(time.perf_counter()-t)
+                bar.set_postfix(imu_init=int(ek.state.imu.is_initialized),
+                    features=len(ek.features),points=len(ek.estimated_world_points));bar.update()
+        finally:bar.close()
+        traj=pd.DataFrame(rows)
+        pts=np.asarray(ek.estimated_world_points,float).reshape(-1,3) if len(ek.estimated_world_points) else np.empty((0,3))
+        out.mkdir(parents=True,exist_ok=True)
+        traj.to_csv(out/"vio_trajectory.csv",index=False)
+        pd.DataFrame(pts,columns=["x","y","z"]).to_csv(out/"vio_world_points.csv",index=False)
+        if traj.empty or not len(pts):raise RuntimeError("Insufficient VIO output")
+        mt=np.mean(times)
+        print(f"Frames={len(traj)} IMU={imu_n} points={len(pts)} mean={mt:.4f}s ({1/mt:.3f} FPS)")
+        return traj,pts
+
+def near3(pts,traj,chunk=500):
+    d=np.empty(len(pts))
+    for s in range(0,len(pts),chunk):
+        P=pts[s:s+chunk];d2=np.sum((P[:,None,:]-traj[None,:,:])**2,axis=2)
+        d[s:s+len(P)]=np.sqrt(d2.min(axis=1))
+    return d
+
+def gray(path,a):
+    a=np.asarray(a);im=np.zeros(a.shape,np.uint8)
+    if a.dtype==bool:im=a.astype(np.uint8)*255
+    else:
+        f=np.isfinite(a)
+        if f.any() and np.max(a[f])>0:im[f]=np.clip(a[f]/np.max(a[f])*255,0,255).astype(np.uint8)
+    cv2.imwrite(str(path),np.flipud(im))
+
+def evidence_grid(traj,pts,out):
+    print("\n"+"="*88+"\nPHASE C4 : 30m GATE + 0.25m XY EVIDENCE\n"+"="*88)
+    xyz=traj[["x","y","z"]].to_numpy(float);pts=pts[np.isfinite(pts).all(1)]
+    accepted=pts[near3(pts,xyz)<=EVIDENCE_R]
+    if not len(accepted):raise RuntimeError("No accepted landmarks")
+    X,Y,Z=accepted.T;xmin,xmax=X.min(),X.max();ymin,ymax=Y.min(),Y.max()
+    W=int(np.floor((xmax-xmin)/RES))+1;H=int(np.floor((ymax-ymin)/RES))+1
+    ix=np.clip(np.floor((X-xmin)/RES).astype(int),0,W-1)
+    iy=np.clip(np.floor((Y-ymin)/RES).astype(int),0,H-1)
+    ev=np.zeros((H,W),np.float32);np.add.at(ev,(iy,ix),1)
+    zs=np.zeros((H,W));zc=np.zeros((H,W),np.int32);np.add.at(zs,(iy,ix),Z);np.add.at(zc,(iy,ix),1)
+    zm=np.full((H,W),np.nan,np.float32);v=zc>0;zm[v]=(zs[v]/zc[v]).astype(np.float32)
+    d=out/"c4_diagnostics";d.mkdir(parents=True,exist_ok=True)
+    np.save(d/"raw.npy",ev);np.save(d/"z_mean.npy",zm);gray(d/"raw.png",ev)
+    meta=dict(resolution_m_per_cell=RES,xmin=float(xmin),xmax=float(xmax),ymin=float(ymin),ymax=float(ymax),
+              grid_width=W,grid_height=H,accepted_landmarks=len(accepted),raw_evidence_cells=int(np.count_nonzero(ev)))
+    pd.DataFrame([meta]).to_csv(d/"metric_grid_metadata.csv",index=False)
+    print(f"accepted={len(accepted)}/{len(pts)} ({100*len(accepted)/len(pts):.3f}%) grid={W}x{H}")
+    return ev,zm,meta
+
+def world_model(ev,zm,meta,out):
+    print("\n"+"="*88+"\nPHASE C5 : N4 + k=3 STRUCTURAL WORLD MODEL\n"+"="*88)
+    obs=ev>0;k=np.ones((3,3),np.uint8);k[1,1]=0
+    nc=cv2.filter2D(obs.astype(np.uint8),cv2.CV_16U,k,borderType=cv2.BORDER_CONSTANT)
+    n4=(~obs)&(nc>=N4_MIN);struct=obs|n4
+    support=np.zeros(obs.shape,np.uint8);support[n4]=nc[n4]
+    conf=np.zeros(ev.shape,np.float32);conf[obs]=(1-np.exp(-ev[obs]/CONF_K)).astype(np.float32)
+    prov=np.zeros(obs.shape,np.uint8);prov[obs]=1;prov[n4]=2
+    if np.any(obs&n4) or np.any(support[n4]<4) or np.any(support[n4]>8):raise RuntimeError("N4 integrity failure")
+    wd=out/"world_model";wd.mkdir(parents=True,exist_ok=True)
+    for n,a in {"metric_evidence":ev,"observed_mask":obs,"observed_confidence":conf,"n4_inferred_mask":n4,
+                "n4_support":support,"structural_mask":struct,"provenance":prov,"z_mean":zm}.items():np.save(wd/f"{n}.npy",a)
+    pd.DataFrame([meta]).to_csv(wd/"metric_grid_metadata.csv",index=False)
+    gray(wd/"structural_mask.png",struct);gray(wd/"observed_confidence.png",conf)
+    print(f"observed={obs.sum()} N4={n4.sum()} structural={struct.sum()}")
+    return dict(wd=wd,obs=obs,n4=n4,struct=struct,conf=conf,zm=zm,meta=meta)
+
+def free_space(traj,m):
+    print("\n"+"="*88+"\nPHASE C6 FINAL : OPTION C / 0.25m FREE CORRIDOR\n"+"="*88)
+    H,W=m["struct"].shape;meta=m["meta"];x0=meta["xmin"];y0=meta["ymin"];r=meta["resolution_m_per_cell"]
+    x=traj.x.to_numpy(float);y=traj.y.to_numpy(float)
+    gx=np.floor((x-x0)/r).astype(int);gy=np.floor((y-y0)/r).astype(int)
+    ok=(gx>=0)&(gx<W)&(gy>=0)&(gy<H);tg=np.zeros((H,W),bool);tg[gy[ok],gx[ok]]=1
+    rc=int(np.ceil(FREE_R/r));ker=cv2.getStructuringElement(cv2.MORPH_ELLIPSE,(2*rc+1,2*rc+1))
+    corridor=cv2.dilate(tg.astype(np.uint8),ker).astype(bool);free=corridor&~m["struct"]
+    np.save(m["wd"]/"trajectory_grid.npy",tg);np.save(m["wd"]/"free_mask.npy",free)
+    fp=np.zeros((H,W),np.uint8);fp[free]=1;np.save(m["wd"]/"free_provenance.npy",fp)
+    print(f"poses inside={ok.sum()}/{len(x)} free={free.sum()} overlap={(free&m['struct']).sum()}")
+    m["free"]=free;return m
+
+def occupancy(traj,m,out):
+    print("\n"+"="*88+"\nPHASE D3 FINAL : DIRECT-ONLY |dZ| <= 0.50m OCCUPANCY\n"+"="*88)
+    obs,n4,free,zm=m["obs"],m["n4"],m["free"],m["zm"];H,W=obs.shape
+    meta=m["meta"];x0=meta["xmin"];y0=meta["ymin"];r=meta["resolution_m_per_cell"]
+    direct=obs&np.isfinite(zm);ys,xs=np.where(direct);sz=zm[ys,xs].astype(float)
+    sxy=np.column_stack((x0+(xs+.5)*r,y0+(ys+.5)*r))
+    tx=traj.x.to_numpy(float);ty=traj.y.to_numpy(float);tz=traj.z.to_numpy(float)
+    f=np.isfinite(tx)&np.isfinite(ty)&np.isfinite(tz);txy=np.column_stack((tx[f],ty[f]));tz=tz[f]
+    nz=np.empty(len(sxy));nd=np.empty(len(sxy))
+    for s in range(0,len(sxy),500):
+        P=sxy[s:s+500];d2=np.sum((P[:,None,:]-txy[None,:,:])**2,axis=2);ii=np.argmin(d2,axis=1)
+        nz[s:s+len(P)]=tz[ii];nd[s:s+len(P)]=np.sqrt(d2[np.arange(len(P)),ii])
+    adz=np.abs(sz-nz);keep=adz<=OCC_DZ;occ=np.zeros((H,W),bool);occ[ys[keep],xs[keep]]=1;occ&=~free
+    if np.any(occ&n4) or np.any(occ&free):raise RuntimeError("D3 semantic overlap")
+    oc=np.zeros((H,W),np.float32);oc[occ]=m["conf"][occ];op=np.zeros((H,W),np.uint8);op[occ]=1
+    nav=np.zeros((H,W),np.uint8);nav[free]=FREE;nav[occ]=OCCUPIED
+    for n,a in {"occupied_mask":occ,"occupancy_confidence":oc,"occupancy_provenance":op,"navigation_state":nav}.items():
+        np.save(m["wd"]/f"{n}.npy",a)
+    d=out/"d2_occupancy_candidates";d.mkdir(parents=True,exist_ok=True)
+    np.save(d/"direct_structural_mask.npy",direct);np.save(d/"nearest_trajectory_distance.npy",nd)
+    np.save(d/"nearest_trajectory_z.npy",nz);np.save(d/"abs_delta_z.npy",adz)
+    np.save(d/"candidate_dz_0p50_mask.npy",occ);np.save(d/"candidate_dz_0p50_confidence.npy",oc)
+    im=np.full((H,W),127,np.uint8);im[nav==FREE]=255;im[nav==OCCUPIED]=0
+    cv2.imwrite(str(m["wd"]/"navigation_state.png"),np.flipud(im));gray(m["wd"]/"occupied_mask.png",occ)
+    print(f"FREE={free.sum()} OCCUPIED={occ.sum()} UNKNOWN={(nav==UNKNOWN).sum()} N4->OCC=0")
+    m["occ"]=occ;m["nav"]=nav;return m
+
+def e1(m,out):
+    print("\n"+"="*88+"\nPHASE E1 : METRIC WORLD -> 600x600 GEOMETRY DIAGNOSTIC\n"+"="*88)
+    H,W=m["nav"].shape;r=m["meta"]["resolution_m_per_cell"];wm=W*r;hm=H*r
+    scale=min(600/W,600/H);eff=r/scale;known=m["free"]|m["occ"]
+    print(f"Grid={W}x{H}  metric={wm:.3f}x{hm:.3f}m  aspect={wm/hm:.4f}")
+    print(f"Uniform 600 fit => {W*scale:.2f}x{H*scale:.2f}px, effective={eff:.6f}m/px")
+    print("Competition reference: 600x600 @ 0.05m/px = 30x30m")
+    print(f"World/30m ratios: width={wm/30:.3f}x height={hm/30:.3f}x")
+    pd.DataFrame([dict(grid_width=W,grid_height=H,resolution_m_per_cell=r,metric_width_m=wm,
+        metric_height_m=hm,uniform_fit_m_per_pixel=eff,known_navigation_cells=int(known.sum()),
+        free_cells=int(m["free"].sum()),occupied_cells=int(m["occ"].sum()))]).to_csv(out/"e1_geometry_report.csv",index=False)
+    print("No final 600x600 PNG generated yet.")
+    return dict(grid_width=W,grid_height=H,resolution_m_per_cell=r,
+                metric_width_m=wm,metric_height_m=hm,uniform_fit_m_per_pixel=eff)
+
+
+def _aruco_detector():
+    if not hasattr(cv2,"aruco"):
+        return None,None
+    ar=cv2.aruco
+    dictionary=ar.getPredefinedDictionary(ar.DICT_4X4_50)
+    try:
+        detector=ar.ArucoDetector(dictionary,ar.DetectorParameters())
+        return ar,detector
+    except AttributeError:
+        return ar,dictionary
+
+def _detect_aruco(grayim, ar, detector):
+    if hasattr(detector,"detectMarkers"):
+        return detector.detectMarkers(grayim)[:2]
+    corners,ids,_=ar.detectMarkers(grayim,detector)
+    return corners,ids
+
+def e2(a,traj,m,e1geo,out):
+    print("\n"+"="*88+"\nPHASE E2 : COMPETITION SCALE / FRAME VALIDATION\n"+"="*88)
+    ar,detector=_aruco_detector()
+    detections=[]
+    if ar is not None:
+        cap=cv2.VideoCapture(str(a.video))
+        frame_i=0
+        while True:
+            ok,im=cap.read()
+            if not ok: break
+            if a.max_frames and frame_i>=a.max_frames: break
+            if frame_i % max(1,a.aruco_stride):
+                frame_i+=1;continue
+            g=cv2.cvtColor(im,cv2.COLOR_BGR2GRAY)
+            corners,ids=_detect_aruco(g,ar,detector)
+            if ids is not None:
+                ids=ids.reshape(-1)
+                centers={}
+                for c,i in zip(corners,ids):
+                    if int(i) in (0,1,2):
+                        centers[int(i)]=np.asarray(c,float).reshape(4,2).mean(0)
+                if centers:
+                    detections.append((frame_i,centers))
+                if all(i in centers for i in (0,1,2)):
+                    break
+            frame_i+=1
+        cap.release()
+
+    triple=[x for x in detections if all(i in x[1] for i in (0,1,2))]
+    marker_status="NOT_AVAILABLE"
+    marker_frame=-1
+    marker_px=np.nan
+    handedness=np.nan
+    if triple:
+        marker_frame,centers=triple[0]
+        v02=centers[2]-centers[0];v01=centers[1]-centers[0]
+        marker_px=float((np.linalg.norm(v02)+np.linalg.norm(v01))/2)
+        handedness=float(np.cross(np.r_[v02,0],np.r_[v01,0])[2])
+        marker_status="REFERENCE_VISIBLE"
+
+    # The current VIO has no exported per-frame camera-to-marker pose. Therefore
+    # ArUco visibility validates the reference but cannot yet create a metrically
+    # rigorous SE(2) transform from 2-D centers alone. For smoke testing only,
+    # use the initial VIO XY as a provisional origin and preserve VIO axes/scale.
+    tx=float(traj.x.iloc[0]);ty=float(traj.y.iloc[0])
+    T=np.array([[1.,0.,-tx],[0.,1.,-ty],[0.,0.,1.]])
+    authoritative=False
+    mode="PROVISIONAL_VIO_START"
+    if a.strict_e2:
+        raise RuntimeError("E2 strict mode: camera-to-marker metric pose is not exported; authoritative competition transform unavailable.")
+
+    d=out/"e2_frame";d.mkdir(parents=True,exist_ok=True)
+    pd.DataFrame([dict(mode=mode,authoritative=authoritative,marker_status=marker_status,
+        marker_frame=marker_frame,marker_center_spacing_px=marker_px,image_handedness=handedness,
+        tx=-tx,ty=-ty,yaw_deg=0.0,scale=1.0,
+        competition_resolution_m_per_pixel=COMP_RES,competition_canvas_m=COMP_SIZE*COMP_RES)]
+        ).to_csv(d/"e2_frame_report.csv",index=False)
+    np.save(d/"T_competition_from_vio_xy.npy",T)
+    print("Marker reference status :",marker_status)
+    print("Frame mode              :",mode)
+    print("Authoritative frame     :",authoritative)
+    print("Competition canvas      : 30.0 x 30.0 m")
+    print("IMPORTANT: E2 fallback is smoke-test geometry, not final marker-authoritative alignment.")
+    m["e2_T"]=T;m["e2_authoritative"]=authoritative;m["e2_mode"]=mode
+    return m
+
+def e3(m,out):
+    print("\n"+"="*88+"\nPHASE E3 : WALL-SEMANTICS / EXTRACTION\n"+"="*88)
+    # Conservative rule: D3 direct occupancy is wall EVIDENCE, not automatically
+    # all black output. Keep only elongated/local-connected evidence and remove
+    # tiny isolated blobs. This is deliberately conservative for smoke testing.
+    occ=m["occ"].astype(np.uint8)
+    n,lab,stats,_=cv2.connectedComponentsWithStats(occ,8)
+    wall=np.zeros_like(occ,bool)
+    kept=0
+    for i in range(1,n):
+        x,y,w,h,area=stats[i]
+        elongated=max(w,h)/max(1,min(w,h))
+        if area>=3 and (elongated>=2.0 or area>=8):
+            wall[lab==i]=1;kept+=1
+    d=out/"e3_walls";d.mkdir(parents=True,exist_ok=True)
+    np.save(d/"wall_evidence_mask.npy",wall)
+    gray(d/"wall_evidence_mask.png",wall)
+    print(f"D3 occupied evidence : {int(occ.sum())}")
+    print(f"Wall evidence cells  : {int(wall.sum())}")
+    print(f"Components retained  : {kept}")
+    print("Semantic status      : CANDIDATE WALL EVIDENCE")
+    m["wall_evidence"]=wall
+    return m
+
+def e4(m,out):
+    print("\n"+"="*88+"\nPHASE E4 : CANONICAL 0.20m WALL GEOMETRY\n"+"="*88)
+    wall=m["wall_evidence"]
+    # Work in metric-grid space: skeletonize candidate wall evidence when available,
+    # then let E5 rasterize the centerline at exactly 0.20 m nominal thickness.
+    if hasattr(cv2,"ximgproc") and hasattr(cv2.ximgproc,"thinning"):
+        center=cv2.ximgproc.thinning(wall.astype(np.uint8)*255)>0
+        method="ximgproc_thinning"
+    else:
+        # Portable morphological skeleton.
+        img=wall.astype(np.uint8);center=np.zeros_like(img)
+        element=cv2.getStructuringElement(cv2.MORPH_CROSS,(3,3))
+        while np.any(img):
+            er=cv2.erode(img,element);op=cv2.dilate(er,element)
+            center|=(img & (~op.astype(bool))).astype(np.uint8)
+            img=er
+        center=center.astype(bool);method="morphological_skeleton"
+    d=out/"e4_wall_geometry";d.mkdir(parents=True,exist_ok=True)
+    np.save(d/"wall_centerline.npy",center);gray(d/"wall_centerline.png",center)
+    pd.DataFrame([dict(wall_thickness_m=WALL_THICKNESS_M,centerline_cells=int(center.sum()),
+        source_resolution_m_per_cell=m["meta"]["resolution_m_per_cell"],method=method)]
+        ).to_csv(d/"e4_wall_geometry_report.csv",index=False)
+    print("Centerline method      :",method)
+    print("Centerline cells       :",int(center.sum()))
+    print("Locked wall thickness  : 0.20 m")
+    m["wall_centerline"]=center
+    return m
+
+def e5(m,out):
+    print("\n"+"="*88+"\nPHASE E5 : EXACT 600x600 @ 0.05m/px RASTER\n"+"="*88)
+    H,W=m["wall_centerline"].shape
+    meta=m["meta"];r=float(meta["resolution_m_per_cell"])
+    ys,xs=np.where(m["wall_centerline"])
+    # metric centers in VIO map, then E2 provisional/authoritative SE(2)
+    xy=np.column_stack((meta["xmin"]+(xs+.5)*r,meta["ymin"]+(ys+.5)*r))
+    if len(xy):
+        q=np.column_stack((xy,np.ones(len(xy)))) @ m["e2_T"].T
+        q=q[:,:2]
+    else:q=np.empty((0,2))
+    # Center reconstructed wall layout on competition canvas as required for raster.
+    # This is explicitly provisional until E2 becomes marker-authoritative.
+    if len(q):
+        mn=q.min(0);mx=q.max(0);ctr=(mn+mx)/2;q=q-ctr
+    canvas=np.full((COMP_SIZE,COMP_SIZE),255,np.uint8)
+    px=np.rint(q[:,0]/COMP_RES + (COMP_SIZE-1)/2).astype(int) if len(q) else np.array([],int)
+    py=np.rint((COMP_SIZE-1)/2 - q[:,1]/COMP_RES).astype(int) if len(q) else np.array([],int)
+    inside=(px>=0)&(px<COMP_SIZE)&(py>=0)&(py<COMP_SIZE)
+    seeds=np.zeros_like(canvas);seeds[py[inside],px[inside]]=255
+    # 0.20m / 0.05m = 4 px nominal thickness. A 4x4 ellipse gives exact nominal raster width.
+    ker=cv2.getStructuringElement(cv2.MORPH_ELLIPSE,(4,4))
+    black=cv2.dilate(seeds,ker)>0
+    canvas[black]=0
+    png=out/"map_estimate.png";cv2.imwrite(str(png),canvas)
+    d=out/"e5_final";d.mkdir(parents=True,exist_ok=True)
+    cv2.imwrite(str(d/"map_estimate.png"),canvas)
+    pd.DataFrame([dict(width_px=COMP_SIZE,height_px=COMP_SIZE,resolution_m_per_pixel=COMP_RES,
+        physical_width_m=COMP_SIZE*COMP_RES,physical_height_m=COMP_SIZE*COMP_RES,
+        nominal_wall_thickness_m=WALL_THICKNESS_M,nominal_wall_thickness_px=4,
+        centerline_points=int(len(q)),points_inside_canvas=int(inside.sum()),
+        points_clipped=int((~inside).sum()),e2_authoritative=bool(m["e2_authoritative"]))]
+        ).to_csv(d/"e5_raster_report.csv",index=False)
+    print("Output                  :",png)
+    print("Raster                  : 600 x 600")
+    print("Resolution              : 0.05 m/pixel")
+    print("Wall thickness          : 0.20 m nominal = 4 px")
+    print("Centerline clipped      :",int((~inside).sum()))
+    m["final_png"]=png
+    return m
+
+def validate_final(m,out):
+    print("\n"+"="*88+"\nFINAL PNG VALIDATOR\n"+"="*88)
+    im=cv2.imread(str(m["final_png"]),cv2.IMREAD_UNCHANGED)
+    checks={}
+    checks["readable"]=im is not None
+    checks["shape_600x600"]=bool(im is not None and im.shape[:2]==(600,600))
+    if im is not None:
+        if im.ndim==3:
+            same=np.all(im[:,:,0]==im[:,:,1]) and np.all(im[:,:,1]==im[:,:,2])
+            vals=np.unique(im.reshape(-1,im.shape[2]),axis=0)
+            binary=all(np.array_equal(v,[0,0,0]) or np.array_equal(v,[255,255,255]) for v in vals)
+        else:
+            same=True;binary=set(np.unique(im).tolist()).issubset({0,255})
+        checks["binary_black_white"]=bool(binary and same)
+        checks["has_wall_pixels"]=bool(np.any(im==0))
+    else:
+        checks["binary_black_white"]=False;checks["has_wall_pixels"]=False
+    checks["e2_authoritative"]=bool(m["e2_authoritative"])
+    technical=checks["readable"] and checks["shape_600x600"] and checks["binary_black_white"] and checks["has_wall_pixels"]
+    checks["technical_smoke_pass"]=bool(technical)
+    pd.DataFrame([checks]).to_csv(out/"final_png_validation.csv",index=False)
+    for k,v in checks.items():print(f"{k:28s}: {v}")
+    print("-"*88)
+    if technical:
+        print("TECHNICAL 200-FRAME SMOKE CONTRACT : PASS")
+    else:
+        raise RuntimeError("Final PNG technical validation failed")
+    if not m["e2_authoritative"]:
+        print("COMPETITION-FRAME AUTHORITY         : PROVISIONAL (expected until metric marker pose is integrated)")
+    return checks
+
+def main():
+    a=args();out=Path(a.output_dir)
+    traj,pts=run_vio(a,out)
+    if a.vio_only:return
+    ev,zm,meta=evidence_grid(traj,pts,out)
+    m=world_model(ev,zm,meta,out)
+    m=free_space(traj,m)
+    m=occupancy(traj,m,out)
+    geo=e1(m,out)
+    m=e2(a,traj,m,geo,out)
+    m=e3(m,out)
+    m=e4(m,out)
+    m=e5(m,out)
+    validate_final(m,out)
+    print("\n"+"="*88+"\nPIPELINE COMPLETE: B -> C4/C5/C6 -> D3 -> E1/E2/E3/E4/E5 -> VALIDATOR\n"+"="*88)
+
+if __name__=="__main__":main()
