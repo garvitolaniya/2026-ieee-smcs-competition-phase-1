@@ -26,7 +26,9 @@ class BasicRosbotController:
         self.last_decision_time = 0
         self.decision_interval = 5.0  # seconds between decisions
         self.action_pending = True
-        self.action_fun = self.move_forward
+        # Start with a deterministic circular trajectory instead of the
+        # original straight-line/random exploration behaviour.
+        self.action_fun = self.move_in_circle
 
         # Victim detection
         self.victim_confidence_threshold = 0.7
@@ -252,6 +254,16 @@ class BasicRosbotController:
             speed = self.max_speed * 0.7
         self.set_wheel_speeds(speed, speed)
 
+    def move_in_circle(self, speed: float = None):
+        """Drive a counter-clockwise circle using differential wheel speeds."""
+        if speed is None:
+            speed = self.max_speed * 0.5
+
+        # The right wheels travel faster than the left wheels, so the robot
+        # follows a left-hand arc.  Make the two speeds closer to increase
+        # the circle radius; make them farther apart to tighten the circle.
+        self.set_wheel_speeds(speed * 0.5, speed)
+
     def turn_left(self, speed: float = None):
         """Turn robot left"""
         if speed is None:
@@ -293,25 +305,10 @@ class BasicRosbotController:
             self.last_decision_time = current_time
             return
 
-        # Priority 3: Exploration
-        elif (not self.action_pending) and (
-            current_time - self.last_decision_time > self.decision_interval
-        ):
-            exploration_actions = [
-                (0.4, self.move_forward),
-                (0.3, self.turn_left),
-                (0.3, self.turn_right),
-            ]
-
-            # Weighted random selection
-            rand_val = random.random()
-            cumulative = 0
-
-            for weight, cb in exploration_actions:
-                cumulative += weight
-                if rand_val <= cumulative:
-                    self.action_fun = cb
-                    break
+        # Priority 3: follow the requested circular trajectory.  Reapply it
+        # after any brief obstacle-avoidance turn.
+        else:
+            self.action_fun = self.move_in_circle
             self.action_pending = True
             self.last_decision_time = current_time
 
@@ -336,3 +333,6 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+# image classification model depth iage pr eploy nhi krna hai ispr results nhi mil rhe h 
